@@ -9,7 +9,7 @@ import os
 import urllib.parse
 import urllib.request
 from bisect import bisect_right
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Europe/Moscow")
@@ -17,10 +17,10 @@ API = "https://v3.football.api-sports.io"
 
 # ---------------- НАСТРОЙКИ (можно крутить) ----------------
 SLOT = timedelta(minutes=110)  # матч занимает ~2 ч; следующий можно ставить через 1ч50
-DAY_START_HOUR = 9             # с какого часа по Москве искать начало игрового дня
-MIN_GAP_H = 2.5                # пауза без матчей от этого размера может закончить игровой день
-MIN_DAY_H = 12                 # но не раньше, чем через столько часов после первого матча
-MAX_DAY_H = 24                 # жёсткий потолок длины игрового дня
+BAND_FROM = 5                  # границу игровых суток ищем в утренней паузе между матчами:
+BAND_TO = 13                   # пауза должна начаться между 05:00 и 13:00 по Москве
+MIN_BREAK_H = 1.0              # минимальная длина паузы, чтобы считать её границей дня
+DEFAULT_BOUNDARY_HOUR = 10     # если паузы нет (матчи идут без остановки), граница в 10:00
 ODDS_LOOKUPS = 20              # для скольких топ-матчей запрашивать коэффициенты (лимит 100 запросов/сутки)
 MIN_RATING = 5                 # матчи ниже этого балла не ставим
 
@@ -136,20 +136,28 @@ def odds_bonus(fixture_id):
 
 
 # ---------------- Логика выбора ----------------
-def cut_game_day(items):
-    """Игровой день: от первого матча до самой ранней достаточно длинной паузы."""
-    items = sorted(items, key=lambda x: x["start"])
-    if not items:
-        return []
-    first = items[0]["start"]
-    max_end = first + SLOT
-    for it in items[1:]:
-        since = (it["start"] - first).total_seconds() / 3600
-        gap = (it["start"] - max_end).total_seconds() / 3600
-        if since >= MAX_DAY_H or (since >= MIN_DAY_H and gap >= MIN_GAP_H):
-            return [x for x in items if x["start"] < it["start"]]
-        max_end = max(max_end, it["start"] + SLOT)
-    return items
+def idle_gaps(items):
+    """Паузы, когда не идёт ни один матч: список (конец последнего матча, начало следующего)."""
+    gaps, max_end = [], None
+    for it in sorted(items, key=lambda x: x["start"]):
+        if max_end is not None and it["start"] > max_end:
+            gaps.append((max_end, it["start"]))
+        end = it["start"] + SLOT
+        max_end = end if max_end is None else max(max_end, end)
+    return gaps
+
+
+def boundary(items, day):
+    """Граница игровых суток на дату day: начало матча после самой длинной утренней паузы."""
+    lo = datetime.combine(day, time(BAND_FROM), TZ)
+    hi = datetime.combine(day, time(BAND_TO), TZ)
+    best = None
+    for a, b in idle_gaps(items):
+        length = b - a
+        if lo <= a <= hi and length >= timedelta(hours=MIN_BREAK_H):
+            if best is None or length > best[0]:
+                best = (length, b)
+    return best[1] if best else datetime.combine(day, time(DEFAULT_BOUNDARY_HOUR), TZ)
 
 
 def pick(items):
@@ -189,10 +197,9 @@ def chat_id():
 
 
 def main():
-    now = datetime.now(TZ)
-    start = now.replace(hour=DAY_START_HOUR, minute=0, second=0, microsecond=0)
+    today = datetime.now(TZ).date()
     raw = []
-    for d in (start.date(), start.date() + timedelta(days=1)):
+    for d in (today, today + timedelta(days=1)):
         raw += api("/fixtures", {"date": d.isoformat(), "timezone": "Europe/Moscow"})
 
     skip = {"PST", "CANC", "ABD", "AWD", "WO", "SUSP"}
@@ -202,15 +209,15 @@ def main():
         r = rating(f)
         if r is None or f["fixture"]["status"]["short"] in skip:
             continue
-        if not (start <= ko < start + timedelta(hours=MAX_DAY_H + 6)):
-            continue
         items.append({
             "id": f["fixture"]["id"], "start": ko, "rating": r,
             "title": f"{f['teams']['home']['name']} — {f['teams']['away']['name']}",
             "league": f["league"]["name"],
         })
 
-    day = cut_game_day(items)
+    t0 = boundary(items, today)
+    t1 = boundary(items, today + timedelta(days=1))
+    day = [x for x in items if t0 <= x["start"] < t1]
     for it in sorted(day, key=lambda x: -x["rating"])[:ODDS_LOOKUPS]:
         it["rating"] += odds_bonus(it["id"])
     chosen = pick([x for x in day if x["rating"] >= MIN_RATING])
