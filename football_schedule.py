@@ -1,6 +1,6 @@
 """Ежедневное расписание футбольных трансляций (время МСК, UTC+3).
 
-Берёт матчи из API-Football, оценивает популярность, выбирает набор
+Берёт матчи из football-data.org (API v4), оценивает популярность, выбирает набор
 непересекающихся матчей с максимальной суммой баллов и шлёт в Телеграм.
 Только стандартная библиотека Python, ничего устанавливать не нужно.
 """
@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Europe/Moscow")
-API = "https://v3.football.api-sports.io"
+API = "https://api.football-data.org/v4"
 
 # ---------------- НАСТРОЙКИ (можно крутить) ----------------
 SLOT = timedelta(minutes=110)  # матч занимает ~2 ч; следующий можно ставить через 1ч50
@@ -22,128 +22,89 @@ DAY_START_HOUR = 9  # с какого часа по Москве искать н
 MIN_GAP_H = 2.5  # пауза без матчей от этого размера может закончить игровой день
 MIN_DAY_H = 12  # но не раньше, чем через столько часов после первого матча
 MAX_DAY_H = 24  # жёсткий потолок длины игрового дня
-ODDS_LOOKUPS = 20  # для скольких топ-матчей запрашивать коэффициенты (лимит 100 запросов/сутки)
 MIN_RATING = 5  # матчи ниже этого балла не ставим
 
-# Бонусы российских матчей (добавляются к баллу лиги)
-RU_BONUS = {235: 35, 237: 25, 236: 12}  # РПЛ, Кубок России, ФНЛ (id лиг в API-Football)
-RU_SUPERCUP_BONUS = 25
-RU_OTHER_BONUS = 6  # ПФЛ и прочие российские турниры
-
-# Баллы лиг по id API-Football. Незнакомая лига из твоего списка стран получает 12.
+# Баллы турниров по коду football-data.org (12 бесплатных турниров + запасной вес 12).
 LEAGUE_W = {
-    2: 100, 1: 100, 4: 100, 9: 90, 15: 80,  # ЛЧ, ЧМ, Евро, Копа Америка, КЧМ
-    3: 70, 848: 55, 531: 70, 5: 55,  # ЛЕ, ЛК, Суперкубок УЕФА, Лига наций
-    6: 70, 7: 70, 10: 25,  # Кубок африканских наций, Кубок Азии, товарищеские
-    13: 60, 11: 35, 17: 40,  # Либертадорес, Судамерикана, ЛЧ АФК
-    39: 80, 140: 78, 135: 70, 78: 70, 61: 60,  # АПЛ, Ла Лига, Серия А, Бундеслига, Лига 1
-    94: 40, 88: 40, 71: 45, 128: 40, 253: 35,  # Португалия, Эредивизие, Бразилия, Аргентина, МЛС
-    307: 40, 262: 35, 98: 20, 292: 20, 169: 15,  # Саудовская, Мексика, Япония, Корея, Китай
-    45: 50, 48: 35, 143: 45, 137: 40, 81: 40, 66: 35,  # кубки Англии, Испании, Италии, Германии, Франции
-    40: 30, 136: 22, 141: 22, 79: 25, 62: 20,  # вторые дивизионы топ-стран
-    235: 40, 236: 15, 237: 20,  # РПЛ, ФНЛ, Кубок России
+    "WC": 100,   # Чемпионат мира
+    "EC": 100,   # Чемпионат Европы
+    "CL": 100,   # Лига чемпионов УЕФА
+    "PL": 80,    # АПЛ
+    "PD": 78,    # Ла Лига
+    "SA": 70,    # Серия А
+    "BL1": 70,   # Бундеслига
+    "FL1": 60,   # Лига 1
+    "BSA": 45,   # Серия А (Бразилия)
+    "DED": 40,   # Эредивизие
+    "PPL": 40,   # Примейра-лига (Португалия)
+    "ELC": 30,   # Чемпионшип (Англия)
 }
-
-# Слова в названии лиги, которые исключаем (женский, молодёжный футбол)
-EXCLUDE = ("women", "u17", "u18", "u19", "u20", "u21", "u23", "youth", "reserve", "futsal")
 
 # Команды, дающие бонус к баллу (подстрока в названии, в нижнем регистре)
 ELITE_SUB = (
     "real madrid", "barcelona", "manchester city", "manchester united", "liverpool", "arsenal",
     "chelsea", "tottenham", "bayern", "borussia dortmund", "paris saint", "juventus",
-    "ac milan", "napoli", "atletico madrid", "bayer leverkusen", "benfica", "porto",
+    "ac milan", "napoli", "atletico madrid", "atlético de madrid", "bayer leverkusen", "benfica", "porto",
 )
-ELITE_EXACT = ("inter",)
-RU_TOP = ("zenit", "spartak moscow", "cska moscow", "dynamo moscow", "krasnodar", "lokomotiv moscow")
+ELITE_EXACT = ("inter", "fc internazionale milano")
 NATIONAL = (
     "brazil", "argentina", "france", "england", "germany", "spain", "portugal",
     "italy", "netherlands", "russia", "croatia", "belgium", "uruguay",
 )
 
-# Страны из твоего списка (как их называет API-Football), плюс международные турниры (World)
-COUNTRIES_RAW = """
-World Russia Australia Austria Azerbaijan Albania Algeria England Belgium Bulgaria Bolivia
-Bosnia-and-Herzegovina Brazil Hungary Venezuela Vietnam Ghana Guatemala Germany Honduras Greece
-Georgia Denmark Egypt Israel India Indonesia Iraq Iran Ireland Iceland Spain Italy Kazakhstan
-Canada Qatar Cyprus China Colombia Costa-Rica Kuwait Latvia Lithuania Luxembourg Malaysia Morocco
-Mexico Moldova Nigeria Netherlands New-Zealand Norway United-Arab-Emirates Panama Paraguay Peru
-Poland Portugal Romania El-Salvador Saudi-Arabia Northern-Ireland North-Macedonia Serbia Singapore
-Slovakia Slovenia USA Thailand Tanzania Tunisia Turkey Uzbekistan Ukraine Uruguay Wales
-Faroe-Islands Finland France Croatia Montenegro Czech-Republic Chile Switzerland Sweden Scotland
-Ecuador Estonia South-Africa South-Korea Japan
-"""
-
-
-def norm(s):
-    return s.lower().replace("-", "").replace(" ", "")
-
-
-COUNTRIES = {norm(c) for c in COUNTRIES_RAW.split()}
-
 
 class ApiError(RuntimeError):
-    """Ошибка, возвращённая API-Football."""
+    """Ошибка, возвращённая football-data.org."""
+
+
+def api_token():
+    token = (os.environ.get("FOOTBALL_DATA_TOKEN") or os.environ.get("API_FOOTBALL_KEY") or "").strip()
+    if not token:
+        raise ApiError("Не задан токен FOOTBALL_DATA_TOKEN (или API_FOOTBALL_KEY).")
+    return token
 
 
 # ---------------- API ----------------
 def api(path, params):
     url = f"{API}{path}?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(url, headers={"x-apisports-key": os.environ["API_FOOTBALL_KEY"]})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        data = json.load(r)
-    errors = data.get("errors")
-    if errors:
-        if isinstance(errors, dict):
-            msg = "; ".join(f"{k}: {v}" for k, v in errors.items())
-        elif isinstance(errors, list):
-            msg = "; ".join(str(e) for e in errors)
-        else:
-            msg = str(errors)
-        raise ApiError(msg)
-    return data.get("response", [])
+    req = urllib.request.Request(url, headers={"X-Auth-Token": api_token()})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as err:
+        body = err.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(body).get("message") or body
+        except json.JSONDecodeError:
+            detail = body or str(err)
+        raise ApiError(f"HTTP {err.code}: {detail}") from err
 
 
-def team_bonus(name, country):
-    name = name.lower()
+def team_bonus(name, area_name):
+    name = (name or "").lower()
     if name in ELITE_EXACT or any(k in name for k in ELITE_SUB):
         return 12
-    if any(k in name for k in RU_TOP):
-        return 8
-    if country == "world" and name in NATIONAL:
+    if area_name == "world" and name in NATIONAL:
         return 12
     return 0
 
 
-def rating(f):
-    """Балл популярности матча или None, если матч не из нашего списка."""
-    lg = f["league"]
-    name = (lg["name"] or "").lower()
-    country = norm(lg["country"] or "")
-    if country not in COUNTRIES or any(w in name for w in EXCLUDE):
-        return None
-    w = LEAGUE_W.get(lg["id"])
-    if w is None:
-        w = 8 if "friendlies" in name else (25 if country == "world" else 12)
-    if country == "russia":
-        if lg["id"] in RU_BONUS:
-            w += RU_BONUS[lg["id"]]
-        elif "super cup" in name:
-            w += RU_SUPERCUP_BONUS
-        else:
-            w += RU_OTHER_BONUS
-    for side in ("home", "away"):
-        w += team_bonus(f["teams"][side]["name"], country)
+def rating(m):
+    """Балл популярности матча."""
+    comp = m.get("competition") or {}
+    area_name = ((m.get("area") or {}).get("name") or "").lower()
+    w = LEAGUE_W.get(comp.get("code"), 12)
+    for side in ("homeTeam", "awayTeam"):
+        team = m.get(side) or {}
+        w += team_bonus(team.get("name") or team.get("shortName"), area_name)
     return w
 
 
-def odds_bonus(fixture_id):
-    """До +8 баллов за равный по силам матч (по коэффициентам Bet365). Нет данных -> 0."""
+def odds_bonus(m):
+    """До +8 баллов за равный по силам матч (если коэффициенты пришли в ответе). Нет данных -> 0."""
     try:
-        r = api("/odds", {"fixture": fixture_id, "bookmaker": 8})
-        bets = r[0]["bookmakers"][0]["bets"]
-        values = next(b for b in bets if b["id"] == 1)["values"]
-        o = {v["value"]: float(v["odd"]) for v in values}
-        ph, pd, pa = 1 / o["Home"], 1 / o["Draw"], 1 / o["Away"]
+        o = m.get("odds") or {}
+        ph, pd, pa = 1 / float(o["homeWin"]), 1 / float(o["draw"]), 1 / float(o["awayWin"])
         return 8 * (1 - abs(ph - pa) / (ph + pd + pa))
     except Exception:
         return 0.0
@@ -205,36 +166,37 @@ def chat_id():
 def main():
     now = datetime.now(TZ)
     start = now.replace(hour=DAY_START_HOUR, minute=0, second=0, microsecond=0)
-    raw = []
+    date_from = (start.date() - timedelta(days=1)).isoformat()
+    date_to = (start.date() + timedelta(days=2)).isoformat()
+
     try:
-        for d in (start.date(), start.date() + timedelta(days=1)):
-            raw += api("/fixtures", {"date": d.isoformat(), "timezone": "Europe/Moscow"})
+        data = api("/matches", {"dateFrom": date_from, "dateTo": date_to})
     except (ApiError, urllib.error.URLError, json.JSONDecodeError) as err:
-        msg = f"⚠️ Ошибка API-Football: {err}"
+        msg = f"⚠️ Ошибка football-data.org: {err}"
         print(msg)
         tg("sendMessage", chat_id=chat_id(), text=msg)
         raise SystemExit(1)
 
-    skip = {"PST", "CANC", "ABD", "AWD", "WO", "SUSP"}
+    skip = {"POSTPONED", "CANCELLED", "SUSPENDED", "AWARDED"}
     items = []
-    for f in raw:
-        ko = datetime.fromisoformat(f["fixture"]["date"]).astimezone(TZ)
-        r = rating(f)
-        if r is None or f["fixture"]["status"]["short"] in skip:
+    for m in data.get("matches", []):
+        if m.get("status") in skip:
             continue
+        ko = datetime.fromisoformat(m["utcDate"]).astimezone(TZ)
         if not (start <= ko < start + timedelta(hours=MAX_DAY_H + 6)):
             continue
+        home = (m.get("homeTeam") or {}).get("shortName") or (m.get("homeTeam") or {}).get("name") or "?"
+        away = (m.get("awayTeam") or {}).get("shortName") or (m.get("awayTeam") or {}).get("name") or "?"
+        comp = (m.get("competition") or {}).get("name") or ""
         items.append({
-            "id": f["fixture"]["id"],
+            "id": m["id"],
             "start": ko,
-            "rating": r,
-            "title": f"{f['teams']['home']['name']} — {f['teams']['away']['name']}",
-            "league": f["league"]["name"],
+            "rating": rating(m) + odds_bonus(m),
+            "title": f"{home} — {away}",
+            "league": comp,
         })
 
     day = cut_game_day(items)
-    for it in sorted(day, key=lambda x: -x["rating"])[:ODDS_LOOKUPS]:
-        it["rating"] += odds_bonus(it["id"])
     chosen = pick([x for x in day if x["rating"] >= MIN_RATING])
 
     if chosen:
